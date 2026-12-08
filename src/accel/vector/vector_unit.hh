@@ -2,10 +2,11 @@
 #define __ACCEL_VECTOR_VECTOR_UNIT_HH__
 
 // =============================================================================
-// VectorUnit Declaration (Act / Norm / Reduct)
-// Hardware FSM: IDLE -> READ_IN -> COMPUTE -> WRITE_OUT -> IDLE
+// VectorUnit Declaration (Act / Norm / Reduct / Fixed-Point Softmax & Scaling)
+// Hardware FSM:
+//   IDLE -> READ_IN -> [READ_AUX] -> COMPUTE -> WRITE_OUT -> [WRITE_AUX] -> IDLE
 //   - Connects to on-chip NoncoherentXBar / SharedSRAM via RequestPort;
-//   - Models lane-parallel pipeline latency and optional INT16 computation.
+//   - Pure integer INT16 arithmetic (257-entry LUT + linear interpolation exp).
 // =============================================================================
 
 #include <cstdint>
@@ -33,8 +34,10 @@ class VectorUnit : public ClockedObject
     {
         IDLE,
         READ_IN,
+        READ_AUX,
         COMPUTE,
         WRITE_OUT,
+        WRITE_AUX,
     };
 
     class VecPort : public RequestPort
@@ -84,6 +87,7 @@ class VectorUnit : public ClockedObject
 
     std::vector<uint8_t> inBuf;
     std::vector<uint8_t> outBuf;
+    std::vector<uint8_t> auxBuf;
 
     EventFunctionWrapper memIssueEvent;
     EventFunctionWrapper computeDoneEvent;
@@ -95,6 +99,7 @@ class VectorUnit : public ClockedObject
         statistics::Scalar actTasks;
         statistics::Scalar normTasks;
         statistics::Scalar reductTasks;
+        statistics::Scalar softmaxTasks;
         statistics::Scalar computeCycles;
         statistics::Scalar busyCycles;
         statistics::Scalar sramReadBytes;
@@ -102,6 +107,8 @@ class VectorUnit : public ClockedObject
         statistics::Scalar sramRetries;
     } stats;
 
+    bool needsReadAux(const TaskDesc &task) const;
+    bool needsWriteAux(const TaskDesc &task) const;
     Cycles estimateComputeCycles(const TaskDesc &task) const;
     void beginMemoryPhase(Phase next_phase, Addr base_addr, uint32_t num_bytes);
     void scheduleMemIssue();

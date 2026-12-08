@@ -1,4 +1,11 @@
 import argparse
+import os
+import sys
+
+# Allow importing Python frontend mappers from <repo>/workloads/
+REPO_ROOT = os.path.abspath(os.path.join(os.path.dirname(__file__), ".."))
+if REPO_ROOT not in sys.path:
+    sys.path.insert(0, REPO_ROOT)
 
 import m5
 import m5.objects as m5_objects
@@ -57,7 +64,7 @@ def parse_args():
         help="SharedSRAM address-to-bank mapping policy",
     )
 
-    # Scheduling & Workload
+    # Scheduling & Workload Selection
     parser.add_argument(
         "--schedule-mode",
         choices=["serial", "scoreboard"],
@@ -65,30 +72,137 @@ def parse_args():
         help="Controller dispatch policy: serial or scoreboard",
     )
     parser.add_argument(
+        "--workload",
+        choices=["gemm", "conv2d", "flash_attn", "naive_attn", "external"],
+        default="gemm",
+        help="Workload to execute: gemm (built-in), conv2d, flash_attn, naive_attn, or external (.ntask)",
+    )
+
+    # Built-in GEMM options
+    parser.add_argument(
         "--vector-op",
         choices=["act", "norm", "reduct"],
         default="act",
-        help="Post-GEMM vector operation: act (ReLU), norm, or reduct",
+        help="Post-GEMM vector op (gemm mode): act (ReLU), norm, or reduct",
     )
-    parser.add_argument("--num-tiles", type=int, default=4, help="Number of tiles")
-    parser.add_argument("--tile-m", type=int, default=64, help="Tile M dimension")
-    parser.add_argument("--tile-n", type=int, default=64, help="Tile N dimension")
-    parser.add_argument("--tile-k", type=int, default=64, help="Tile K dimension")
+    parser.add_argument("--num-tiles", type=int, default=4, help="Number of tiles (gemm mode)")
+    parser.add_argument("--tile-m", type=int, default=64, help="Tile M dimension (gemm/conv2d)")
+    parser.add_argument("--tile-n", type=int, default=64, help="Tile N dimension (gemm/conv2d)")
+    parser.add_argument("--tile-k", type=int, default=64, help="Tile K dimension (gemm/conv2d)")
     parser.add_argument(
         "--no-double-buffer",
         action="store_true",
-        help="Disable multi-slot ping-pong buffering in SharedSRAM",
+        help="Disable multi-slot / ping-pong buffering in SharedSRAM",
     )
     parser.add_argument(
         "--preload-all",
         action="store_true",
-        help="Preload all tile inputs into SharedSRAM before launching compute",
+        help="Preload all tile inputs into SharedSRAM before compute (gemm mode)",
     )
+
+    # Conv2D options
+    parser.add_argument("--conv-h", type=int, default=16, help="Conv2D input height")
+    parser.add_argument("--conv-w", type=int, default=16, help="Conv2D input width")
+    parser.add_argument("--conv-ic", type=int, default=32, help="Conv2D input channels")
+    parser.add_argument("--conv-oc", type=int, default=32, help="Conv2D output channels")
+    parser.add_argument("--conv-kh", type=int, default=3, help="Conv2D kernel height")
+    parser.add_argument("--conv-kw", type=int, default=3, help="Conv2D kernel width")
+    parser.add_argument("--conv-stride", type=int, default=1, help="Conv2D stride")
+    parser.add_argument("--conv-pad", type=int, default=1, help="Conv2D padding")
+    parser.add_argument("--conv-tm", type=int, default=32, help="Conv2D output M tile size")
+    parser.add_argument("--conv-tn", type=int, default=32, help="Conv2D output N tile size")
+    parser.add_argument("--conv-tk", type=int, default=64, help="Conv2D reduction K tile size")
+    parser.add_argument("--conv-rshift", type=int, default=3, help="Conv2D fixed-point right shift")
+    parser.add_argument("--conv-no-relu", action="store_true", help="Disable post-Conv2D ReLU")
+    parser.add_argument("--sram-slots", type=int, default=4, help="Concurrent on-chip SRAM tile slots")
+
+    # Attention (FlashAttention / Naive Attention) options
+    parser.add_argument("--seq-len", type=int, default=128, help="Attention sequence length N")
+    parser.add_argument("--head-dim", type=int, default=64, help="Attention head dimension d")
+    parser.add_argument("--attn-br", type=int, default=32, help="Attention Q block rows Br")
+    parser.add_argument("--attn-bc", type=int, default=32, help="FlashAttention K/V block cols Bc")
+    parser.add_argument(
+        "--attn-rshift-qk",
+        type=int,
+        default=-1,
+        help="Fixed-point right shift for Q*K^T (-1 = auto ~log2(sqrt(d)))",
+    )
+
+    # Direct external .ntask program options
+    parser.add_argument("--program-file", default="", help="Path to external .ntask file")
+    parser.add_argument("--dram-init-file", default="", help="Path to external dram_init.bin")
+    parser.add_argument("--golden-file", default="", help="Path to external golden.bin")
+    parser.add_argument("--verify-dram-addr", type=lambda x: int(x, 0), default=0, help="Output DRAM addr")
+    parser.add_argument("--verify-bytes", type=int, default=0, help="Output verification byte size")
     return parser.parse_args()
 
 
 def main():
     args = parse_args()
+
+    # 0. Compile Python operator workload into OUT_DIR if requested
+    out_dir = m5.options.outdir
+    ext_meta = None
+    if args.workload == "conv2d":
+        from workloads.conv2d_mapper import compile_conv2d
+
+        ext_meta = compile_conv2d(
+            out_dir=out_dir,
+            in_h=args.conv_h,
+            in_w=args.conv_w,
+            in_c=args.conv_ic,
+            out_c=args.conv_oc,
+            k_h=args.conv_kh,
+            k_w=args.conv_kw,
+            stride=args.conv_stride,
+            pad=args.conv_pad,
+            tm=args.conv_tm,
+            tn=args.conv_tn,
+            tk=args.conv_tk,
+            rshift=args.conv_rshift,
+            relu=not args.conv_no_relu,
+            num_slots=1 if args.no_double_buffer else args.sram_slots,
+            double_buf_k=not args.no_double_buffer,
+            sram_base=0x80000000,
+        )
+    elif args.workload == "flash_attn":
+        from workloads.attention_mapper import compile_flash_attention
+
+        ext_meta = compile_flash_attention(
+            out_dir=out_dir,
+            seq_len=args.seq_len,
+            head_dim=args.head_dim,
+            br=args.attn_br,
+            bc=args.attn_bc,
+            rshift_qk=args.attn_rshift_qk,
+            num_q_slots=1 if args.no_double_buffer else args.sram_slots,
+            double_buf_kv=not args.no_double_buffer,
+            sram_base=0x80000000,
+        )
+    elif args.workload == "naive_attn":
+        from workloads.attention_mapper import compile_naive_attention
+
+        ext_meta = compile_naive_attention(
+            out_dir=out_dir,
+            seq_len=args.seq_len,
+            head_dim=args.head_dim,
+            br=args.attn_br,
+            rshift_qk=args.attn_rshift_qk,
+            num_slots=1 if args.no_double_buffer else min(args.sram_slots, 2),
+            sram_base=0x80000000,
+        )
+    elif args.workload == "external":
+        if not args.program_file:
+            raise ValueError("--program-file is required when --workload=external")
+        ext_meta = {
+            "program_file": args.program_file,
+            "dram_init_file": args.dram_init_file,
+            "dram_init_addr": 0x0,
+            "golden_file": args.golden_file,
+            "verify_dram_addr": args.verify_dram_addr,
+            "verify_bytes": args.verify_bytes,
+            "summary": f"external({args.program_file})",
+        }
 
     # 1. Global system, clock domain, timing mode, and non-overlapping address map
     system = System()
@@ -160,7 +274,7 @@ def main():
     )
 
     # 5. Host workload driver & numerical verifier
-    system.driver = WorkloadDriver(
+    driver_kwargs = dict(
         controller=system.controller,
         start_delay="10ns",
         sram_base_addr=0x80000000,
@@ -172,6 +286,16 @@ def main():
         use_double_buffer=not args.no_double_buffer,
         preload_all=args.preload_all,
     )
+    if ext_meta is not None:
+        driver_kwargs.update(
+            program_file=ext_meta["program_file"],
+            dram_init_file=ext_meta["dram_init_file"],
+            dram_init_addr=ext_meta["dram_init_addr"],
+            golden_file=ext_meta["golden_file"],
+            verify_dram_addr=ext_meta["verify_dram_addr"],
+            verify_bytes=ext_meta["verify_bytes"],
+        )
+    system.driver = WorkloadDriver(**driver_kwargs)
 
     # 6. Port wiring (RequestPort <-> ResponsePort)
     system.dma.mem_port = system.mem_ctrl.port
@@ -184,12 +308,16 @@ def main():
     root = Root(full_system=False, system=system)
     m5.instantiate()
 
+    wl_desc = (
+        ext_meta["summary"]
+        if ext_meta is not None
+        else f"gemm({args.num_tiles}x[{args.tile_m}x{args.tile_n}x{args.tile_k}], vec={args.vector_op})"
+    )
     print(
         f"=== Starting Accelerator Simulation "
-        f"(mode={args.schedule_mode}, double_buf={not args.no_double_buffer}, "
-        f"preload_all={args.preload_all}, mxus={args.num_mxus}x[{args.array_size}x{args.array_size}], "
-        f"tiles={args.num_tiles}x[{args.tile_m}x{args.tile_n}x{args.tile_k}], "
-        f"vec_op={args.vector_op}, sram={args.num_banks}B/{args.mapping}/c={args.sram_cycle_time}, "
+        f"(workload={wl_desc}, mode={args.schedule_mode}, "
+        f"mxus={args.num_mxus}x[{args.array_size}x{args.array_size}], "
+        f"sram={args.num_banks}B/{args.mapping}/c={args.sram_cycle_time}, "
         f"dram={args.dram_class}) ==="
     )
     exit_event = m5.simulate()

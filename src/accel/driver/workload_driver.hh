@@ -3,9 +3,10 @@
 
 // =============================================================================
 // WorkloadDriver Declaration
-// Generates tiled GEMM + Vector (Act / Norm / Reduct) operator DAGs,
-// preloads off-chip DDR input matrices via Functional access, dispatches the
-// dependency graph to Controller, and verifies bit-exact numerical output.
+// Supports two execution modes:
+//   1. Built-in tiled GEMM + Vector mode (when `program_file` is empty);
+//   2. Generic external NPU program mode (.ntask + dram_init.bin + golden.bin)
+//      compiled by Python operator mappers (Conv2D, FlashAttention, etc.).
 // =============================================================================
 
 #include <cstdint>
@@ -30,6 +31,7 @@ class WorkloadDriver : public SimObject
     const Tick startDelay;
     const Addr sramBaseAddr;
 
+    // Built-in GEMM workload parameters
     const uint32_t numTiles;
     const uint32_t tileM;
     const uint32_t tileN;
@@ -38,14 +40,25 @@ class WorkloadDriver : public SimObject
     const bool useDoubleBuffer;
     const bool preloadAll;
 
+    // External .ntask program parameters
+    const std::string programFile;
+    const std::string dramInitFile;
+    const Addr dramInitAddr;
+    const std::string goldenFile;
+    const Addr verifyDramAddr;
+    const uint32_t verifyBytes;
+
     std::vector<std::vector<int16_t>> expectedOutputs;
     std::vector<Addr> outputAddrs;
 
     EventFunctionWrapper startEvent;
 
     void launchWorkload();
+    void launchBuiltinGemm();
+    void launchExternalProgram();
     void onWorkloadComplete();
     void verifyOutputs();
+    void verifyExternalOutput();
 
   public:
     explicit WorkloadDriver(const WorkloadDriverParams &params);

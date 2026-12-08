@@ -34,7 +34,7 @@ class MXU(ClockedObject):
 
 
 class VectorUnit(ClockedObject):
-    """Vector / Non-linear Processing Unit (Act / Norm / Reduct)."""
+    """Vector / Non-linear Processing Unit (Act / Norm / Reduct / Softmax)."""
 
     type = "VectorUnit"
     cxx_header = "accel/vector/vector_unit.hh"
@@ -44,14 +44,14 @@ class VectorUnit(ClockedObject):
     sram_port = RequestPort("Request port to on-chip NoncoherentXBar / SharedSRAM")
 
     vec_lanes = Param.Unsigned(16, "Number of parallel vector lanes")
-    act_latency = Param.Cycles(4, "Base pipeline latency for Act Unit")
-    norm_latency = Param.Cycles(12, "Base pipeline latency for Norm Unit")
+    act_latency = Param.Cycles(4, "Base pipeline latency for Act / Scale Unit")
+    norm_latency = Param.Cycles(12, "Base pipeline latency for Norm / Softmax Unit")
     reduct_latency = Param.Cycles(8, "Base pipeline latency for Reduct Unit")
     burst_size = Param.Unsigned(64, "SRAM access burst size in bytes")
     max_inflight = Param.Unsigned(8, "Maximum concurrent in-flight SRAM requests")
     elem_bytes = Param.Unsigned(2, "Bytes per vector element (2 = INT16)")
     functional_compute = Param.Bool(
-        True, "Perform real INT16 Act/Norm/Reduct on SRAM vector data"
+        True, "Perform real INT16 vector/softmax operations on SRAM data"
     )
 
 
@@ -114,7 +114,7 @@ class Controller(ClockedObject):
 
 
 class WorkloadDriver(SimObject):
-    """Host-side stimulus generator and bit-exact numerical verifier."""
+    """Host-side stimulus generator / generic .ntask program loader & verifier."""
 
     type = "WorkloadDriver"
     cxx_header = "accel/driver/workload_driver.hh"
@@ -126,16 +126,36 @@ class WorkloadDriver(SimObject):
     sram_base_addr = Param.Addr(
         0x80000000, "Base physical address of on-chip SharedSRAM"
     )
-    num_tiles = Param.Unsigned(4, "Number of matrix tiles to execute")
-    tile_m = Param.Unsigned(64, "Tile matrix M dimension")
-    tile_n = Param.Unsigned(64, "Tile matrix N dimension")
-    tile_k = Param.Unsigned(64, "Tile matrix K dimension")
+    num_tiles = Param.Unsigned(4, "Number of matrix tiles (built-in GEMM mode)")
+    tile_m = Param.Unsigned(64, "Tile matrix M dimension (built-in GEMM mode)")
+    tile_n = Param.Unsigned(64, "Tile matrix N dimension (built-in GEMM mode)")
+    tile_k = Param.Unsigned(64, "Tile matrix K dimension (built-in GEMM mode)")
     vector_op = Param.String(
-        "act", "Post-GEMM vector operation: 'act' (ReLU), 'norm', or 'reduct'"
+        "act", "Post-GEMM vector op (built-in mode): 'act', 'norm', or 'reduct'"
     )
     use_double_buffer = Param.Bool(
-        True, "Enable multi-slot ping-pong buffering in SharedSRAM"
+        True, "Enable multi-slot ping-pong buffering (built-in GEMM mode)"
     )
     preload_all = Param.Bool(
-        False, "Preload all tile inputs into SharedSRAM before launching compute"
+        False, "Preload all tiles into SharedSRAM before compute (built-in mode)"
+    )
+
+    # Generic external program mode (.ntask + binary DRAM init & golden output)
+    program_file = Param.String(
+        "", "Path to compiled .ntask program file (empty uses built-in GEMM)"
+    )
+    dram_init_file = Param.String(
+        "", "Path to raw DRAM initialization image for external program mode"
+    )
+    dram_init_addr = Param.Addr(
+        0x0, "Base physical DRAM address where dram_init_file is loaded"
+    )
+    golden_file = Param.String(
+        "", "Path to expected INT16 golden output binary for verification"
+    )
+    verify_dram_addr = Param.Addr(
+        0x0, "Base physical DRAM address of output tensor to verify"
+    )
+    verify_bytes = Param.Unsigned(
+        0, "Byte size of output tensor to verify in external program mode"
     )

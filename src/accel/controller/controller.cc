@@ -109,6 +109,10 @@ Controller::tryDispatchTask(const TaskDesc &task)
       case TaskType::VEC_ACT:
       case TaskType::VEC_NORM:
       case TaskType::VEC_REDUCT:
+      case TaskType::VEC_SOFTMAX:
+      case TaskType::VEC_ONLINE_SOFTMAX:
+      case TaskType::VEC_ROW_SCALE:
+      case TaskType::VEC_ROW_DIV:
         if (!vectorUnit->isBusy()) {
             DPRINTF(AccelCtrl,
                     "Dispatching task #%lu (%s, tile=%u) to VectorUnit\n",

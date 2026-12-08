@@ -130,11 +130,12 @@ MXU::startTask(const TaskDesc &task, DoneCallback cb)
     const uint32_t bytes_c = task.m * task.n * elemBytes;
 
     DPRINTF(AccelMXU,
-            "MXU[%u] start task #%lu (tile=%u, MATMUL %ux%ux%u, "
-            "A=0x%lx[%uB], B=0x%lx[%uB], C=0x%lx[%uB])\n",
+            "MXU[%u] start task #%lu (tile=%u, MATMUL %ux%ux%u, acc=%d, "
+            "transB=%d, rshift=%u, A=0x%lx[%uB], B=0x%lx[%uB], C=0x%lx[%uB])\n",
             mxuId, task.id, task.tile_id, task.m, task.n, task.k,
-            task.src_addr, bytes_a, task.wgt_addr, bytes_b,
-            task.dst_addr, bytes_c);
+            int(task.accumulate), int(task.transpose_b),
+            unsigned(task.rshift), task.src_addr, bytes_a, task.wgt_addr,
+            bytes_b, task.dst_addr, bytes_c);
 
     bufA.assign(bytes_a, 0);
     bufB.assign(bytes_b, 0);
@@ -175,7 +176,7 @@ MXU::tryIssueMem()
         return;
     }
     if (phase != Phase::READ_A && phase != Phase::READ_B &&
-        phase != Phase::WRITE_C) {
+        phase != Phase::READ_C && phase != Phase::WRITE_C) {
         return;
     }
     if (bytesIssued >= phaseTotalBytes || inflightBursts >= maxInflight) {
@@ -222,21 +223,31 @@ MXU::performFunctionalGemm()
     const uint32_t M = currentTask.m;
     const uint32_t N = currentTask.n;
     const uint32_t K = currentTask.k;
+    const bool acc_mode = currentTask.accumulate;
+    const bool trans_b = currentTask.transpose_b;
+    const uint8_t rshift = currentTask.rshift;
+
     const int16_t *A = reinterpret_cast<const int16_t *>(bufA.data());
     const int16_t *B = reinterpret_cast<const int16_t *>(bufB.data());
     int16_t *C = reinterpret_cast<int16_t *>(bufC.data());
 
     for (uint32_t i = 0; i < M; ++i) {
         for (uint32_t j = 0; j < N; ++j) {
-            int32_t acc = 0;
+            int32_t sum = 0;
             for (uint32_t k = 0; k < K; ++k) {
-                acc += static_cast<int32_t>(A[i * K + k]) *
-                       static_cast<int32_t>(B[k * N + j]);
+                const int32_t a_val = static_cast<int32_t>(A[i * K + k]);
+                const int32_t b_val = static_cast<int32_t>(
+                    trans_b ? B[j * K + k] : B[k * N + j]);
+                sum += a_val * b_val;
             }
-            acc = std::clamp<int32_t>(
-                acc, std::numeric_limits<int16_t>::min(),
+            const int32_t scaled = (rshift > 0) ? (sum >> rshift) : sum;
+            int32_t out_val =
+                acc_mode ? (static_cast<int32_t>(C[i * N + j]) + scaled)
+                         : scaled;
+            out_val = std::clamp<int32_t>(
+                out_val, std::numeric_limits<int16_t>::min(),
                 std::numeric_limits<int16_t>::max());
-            C[i * N + j] = static_cast<int16_t>(acc);
+            C[i * N + j] = static_cast<int16_t>(out_val);
         }
     }
 }
@@ -284,6 +295,9 @@ MXU::handleTimingResp(PacketPtr pkt)
     } else if (phase == Phase::READ_B) {
         std::memcpy(bufB.data() + offset, pkt->getConstPtr<uint8_t>(), size);
         stats.sramReadBytes += size;
+    } else if (phase == Phase::READ_C) {
+        std::memcpy(bufC.data() + offset, pkt->getConstPtr<uint8_t>(), size);
+        stats.sramReadBytes += size;
     } else if (phase == Phase::WRITE_C) {
         stats.sramWriteBytes += size;
     } else {
@@ -299,6 +313,14 @@ MXU::handleTimingResp(PacketPtr pkt)
             const uint32_t bytes_b = currentTask.k * currentTask.n * elemBytes;
             beginMemoryPhase(Phase::READ_B, currentTask.wgt_addr, bytes_b);
         } else if (phase == Phase::READ_B) {
+            if (currentTask.accumulate) {
+                const uint32_t bytes_c =
+                    currentTask.m * currentTask.n * elemBytes;
+                beginMemoryPhase(Phase::READ_C, currentTask.dst_addr, bytes_c);
+            } else {
+                startComputePhase();
+            }
+        } else if (phase == Phase::READ_C) {
             startComputePhase();
         } else if (phase == Phase::WRITE_C) {
             finishTask();

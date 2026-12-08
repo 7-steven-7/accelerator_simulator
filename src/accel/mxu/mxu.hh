@@ -3,10 +3,11 @@
 
 // =============================================================================
 // MXU (Matrix Execution Unit) Declaration
-// Hardware FSM: IDLE -> READ_A -> READ_B -> COMPUTE -> WRITE_C -> IDLE
+// Hardware FSM:
+//   IDLE -> READ_A -> READ_B -> [READ_C if accumulate] -> COMPUTE -> WRITE_C
 //   - Connects to on-chip NoncoherentXBar / SharedSRAM via RequestPort;
-//   - Supports burst pipelining (max_inflight) and Retry backpressure;
-//   - Models systolic array cycles and optional bit-exact INT16 GEMM.
+//   - Supports burst pipelining (max_inflight), Retry backpressure, K-dim
+//     partial-sum accumulation, optional B^T indexing, and INT16 rshift scaling.
 // =============================================================================
 
 #include <cstdint>
@@ -35,6 +36,7 @@ class MXU : public ClockedObject
         IDLE,
         READ_A,
         READ_B,
+        READ_C,
         COMPUTE,
         WRITE_C,
     };

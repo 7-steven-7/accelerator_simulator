@@ -27,6 +27,7 @@
   - [2. DMA 与片外主存：异步突发流水、双端背压与 DRAM 建模](#2-dma-与片外主存异步突发流水双端背压与-dram-建模)
   - [3. SharedSRAM 与 NoncoherentXBar：多体映射、Bank 冲突与有序抢占](#3-sharedsram-与-noncoherentxbar多体映射bank-冲突与有序抢占)
   - [4. MXU 脉动阵列、VectorUnit 向量单元与 WorkloadDriver](#4-mxu-脉动阵列vectorunit-向量单元与-workloaddriver)
+- [算子映射框架（Conv2D / FlashAttention / Naive Attention）](#算子映射框架conv2d-flashattention--naive-attention)
 - [快速开始](#快速开始)
 - [如何编译](#如何编译)
 - [如何运行](#如何运行)
@@ -58,6 +59,10 @@
 ├── scripts/
 │   ├── build.sh                    # 一键编译脚本（支持环境变量覆盖）
 │   └── run.sh                      # 一键运行脚本（自动配置输出目录与 DebugFlag）
+├── workloads/
+│   ├── npu_ir.py                   # .ntask 宏指令 IR、自动 RAW/WAR/WAW 依赖构建与定点 LUT
+│   ├── conv2d_mapper.py            # Conv2D (im2col -> K 维累加 GEMM + ReLU) 映射编译器
+│   └── attention_mapper.py         # FlashAttention 与 Naive Attention 映射编译器
 └── src/accel/
     ├── SConscript                  # gem5 EXTRAS 构建规则与 DebugFlag 注册
     ├── Accelerator.py              # 所有 SimObject 的 Python 参数与端口声明
@@ -204,7 +209,51 @@ $$T_{\text{compute}} = \left\lceil \frac{M}{R} \right\rceil \cdot \left\lceil \f
 
 #### 4.3 WorkloadDriver（工作负载驱动与端到端自检）
 
-`WorkloadDriver` 在仿真初始化阶段通过零周期 Functional 通道向片外 DRAM 写入确定性测试矩阵 `A`、`B`，并根据配置模式（单槽串行、多槽位 Ping-Pong 流水或 `--preload-all` 全量片上预取）生成任务序列提交给 `Controller`。当全部 Tile 执行完毕后，通过 Functional 通道读回 DRAM 中的最终结果 `Y`，与 CPU 参考计算逐元素比对，确认 100% 比特精确后调用 `exitSimulationLoopClassic()` 结束仿真。
+`WorkloadDriver` 支持**内建分块 GEMM 模式**与**通用外部程序模式（`.ntask`）**：在外部程序模式下，启动时通过零周期 Functional 通道将 `dram_init.bin` 灌入片外 DRAM 并加载 `program.ntask` 全部宏指令提交给 `Controller`；仿真结束后读回片外输出并与 `golden.bin` 逐元素比对，确认 100% 比特精确后调用 `exitSimulationLoopClassic()` 优雅结束。
+
+---
+
+## 算子映射框架（Conv2D / FlashAttention / Naive Attention）
+
+为支持无需重编 gem5 即可快速探索不同算子、Tiling 切分与片上复用策略，模拟器采用**软硬件解耦的前端映射架构**：
+
+1. **Python 映射编译器（`workloads/`）**：纯标准库实现（无第三方依赖），负责将高层算子切分为底层原语任务流（`program.ntask`），通过 `ProgramBuilder` 按物理地址区间**自动推导 `RAW / WAR / WAW` 依赖边**，同时导出片外输入镜像（`dram_init.bin`）与纯 INT16 定点参考结果（`golden.bin`）。
+2. **纯 INT16 硬件原语扩展**：
+   - **`MXU`**：新增 `accumulate`（Output-Stationary K 维累加 `READ_C → C += (A×B) >> rshift → WRITE_C`）、`transpose_b`（原生支持 $Q_i K_j^T$）与算术右移 `rshift`（免费融合 $1/\sqrt{d}$ 缩放）；
+   - **`VectorUnit`**：内置 257 项纯整数查表 + 3-bit 线性插值 `exp` 单元（Q7.8 → Q0.12，零浮点运算），支持 `VEC_SOFTMAX`、`VEC_ONLINE_SOFTMAX`（维护 8 字节/行的片上 `{m, alpha, l}` 状态缓冲）、`VEC_ROW_SCALE` 与 `VEC_ROW_DIV`。
+3. **内置三个完整算子映射器**：
+   - **Conv2D（`--workload conv2d`）**：Python 侧完成 `im2col` 展开，采用多输出空间槽位（`--sram-slots`）+ **共享权重块广播** + **K 维 Ping-Pong 累加** + 片上 ReLU；
+   - **FlashAttention（`--workload flash_attn`）**：多个 $Q_i$ 块常驻片上 SRAM，**共享同一份 Ping-Pong $K_j, V_j$ 缓冲**，所有中间 $S_{ij}, \tilde{P}_{ij}, O_i$ 与在线 Softmax 状态均留在片上，`S/P` 永不落盘 DDR4；
+   - **Naive Attention（`--workload naive_attn`）**：使用完全相同的 INT16 $Q, K, V$ 输入，执行非融合三遍流程（$S, P$ 均写回并重读 DDR4），用于与 FlashAttention 直接做同参数 A/B 对比。
+
+### 一键运行算子映射实验
+
+```bash
+# 1. Conv2D (16x16x32 -> 16x16x32, 3x3, pad=1)：对比串行基线 vs Scoreboard 权重共享并行
+OUT_DIR=m5out/conv2d_ser ./scripts/run.sh --workload conv2d --schedule-mode serial --no-double-buffer
+OUT_DIR=m5out/conv2d_sb  ./scripts/run.sh --workload conv2d --schedule-mode scoreboard --conv-tm 32 --conv-tn 32 --conv-tk 64
+
+# 2. Naive Attention vs FlashAttention 同参数 A/B 对比 (N=128/256, d=64, Br=32, Bc=32)
+OUT_DIR=m5out/naive_128 ./scripts/run.sh --workload naive_attn --seq-len 128 --head-dim 64 --attn-br 32
+OUT_DIR=m5out/flash_128 ./scripts/run.sh --workload flash_attn --seq-len 128 --head-dim 64 --attn-br 32 --attn-bc 32
+
+OUT_DIR=m5out/naive_256 ./scripts/run.sh --workload naive_attn --seq-len 256 --head-dim 64 --attn-br 32
+OUT_DIR=m5out/flash_256 ./scripts/run.sh --workload flash_attn --seq-len 256 --head-dim 64 --attn-br 32 --attn-bc 32
+```
+
+### 实测对照结果（gem5 v26.0 · 1 GHz · 4× MXU `16×16` · 16-Bank Interleaved SRAM · DDR4-2400）
+
+| 算子与配置 | 总周期数 | 片外 DMA 流量 | 片上 SRAM 占用 | 活跃 MXU 任务分布 | INT16 校验 |
+| :--- | ---: | ---: | ---: | :--- | :---: |
+| `conv2d` 串行基线 (`16×16×32, 3×3`) | 65,969 | 304.0 KB | 16 KB | `[40, 0, 0, 0]` | PASS |
+| **`conv2d` Scoreboard 权重共享** (`tk=64`) | **23,208** | **196.0 KB** | 56 KB | `[21, 16, 3, 0]` | PASS |
+| **`conv2d` Scoreboard 权重共享** (`tk=128`) | **22,751** | **196.0 KB** | 96 KB | `[12, 8, 2, 2]` | PASS |
+| `naive_attn` (`N=128, d=64`) | 22,866 | 192.0 KB | 72 KB | `[4, 4, 0, 0]` | PASS |
+| **`flash_attn` (`N=128, d=64`)** | **19,050** | **64.0 KB (-3.0×)** | **65 KB** | `[12, 10, 7, 3]` | PASS (`0.50 LSB`) |
+| `naive_attn` (`N=256, d=64`) | 83,138 | 640.0 KB | 168 KB | `[8, 8, 0, 0]` | PASS |
+| **`flash_attn` (`N=256, d=64`)** | **65,203** | **192.0 KB (-3.3×)** | **65 KB** | `[57, 35, 31, 5]` | PASS (`0.51 LSB`) |
+
+> 注：纯定点 FlashAttention 与 Naive Attention 在完全相同输入下的平均绝对误差仅 `0.50–0.51 LSB`，且每个配置均通过 100% 比特精确硬件校验。
 
 ---
 
