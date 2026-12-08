@@ -1,0 +1,43 @@
+# -*- coding: utf-8 -*-
+# ==============================================================================
+# gem5 External Build Script (SConscript)
+# Loaded automatically by gem5 scons via: EXTRAS=<repo>/src/accel
+# ==============================================================================
+
+Import('*')
+
+# 1. Register Python SimObject parameter definitions
+SimObject(
+    'Accelerator.py',
+    sim_objects=[
+        'MXU',
+        'VectorUnit',
+        'DMA',
+        'SharedSRAM',
+        'Controller',
+        'WorkloadDriver',
+    ],
+)
+
+# 2. Register C++ source files
+Source('mxu/mxu.cc')
+Source('vector/vector_unit.cc')
+Source('dma/dma.cc')
+Source('sram/shared_sram.cc')
+Source('controller/controller.cc')
+Source('driver/workload_driver.cc')
+
+# 3. Register fine-grained DebugFlags (--debug-flags=<flag>)
+DebugFlag('AccelCtrl', 'Accelerator Controller & Scoreboard scheduler')
+DebugFlag('AccelMXU', 'Accelerator Matrix Execution Unit (MXU)')
+DebugFlag('AccelVec', 'Accelerator Vector Unit (Act / Norm / Reduct)')
+DebugFlag('AccelDMA', 'Accelerator Dual-Port DMA Engine')
+DebugFlag('AccelSRAM', 'Accelerator Multi-Bank Shared SRAM')
+DebugFlag('AccelDriver', 'Accelerator Workload Driver & Verifier')
+
+# 4. Compound DebugFlag (--debug-flags=Accel enables all accelerator traces)
+CompoundFlag(
+    'Accel',
+    ['AccelCtrl', 'AccelMXU', 'AccelVec', 'AccelDMA', 'AccelSRAM', 'AccelDriver'],
+    'All Accelerator debug flags',
+)

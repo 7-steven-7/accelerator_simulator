@@ -1,0 +1,13 @@
+# Simulation outputs
+m5out/
+*.log
+
+# Python caches
+__pycache__/
+*.py[cod]
+*.egg-info/
+
+# Editor / OS metadata
+.DS_Store
+Thumbs.db
+*.swp
