@@ -1,4 +1,4 @@
-#include "accel/sram/shared_sram.hh"
+#include "accel/sram/sram.hh"
 
 #include <algorithm>
 #include <iterator>
@@ -13,47 +13,47 @@ namespace accel
 {
 
 AddrRangeList
-SharedSRAM::SRAMPort::getAddrRanges() const
+SRAM::SRAMPort::getAddrRanges() const
 {
     return owner.handleGetAddrRanges();
 }
 
 Tick
-SharedSRAM::SRAMPort::recvAtomic(PacketPtr pkt)
+SRAM::SRAMPort::recvAtomic(PacketPtr pkt)
 {
     return owner.handleAtomic(pkt);
 }
 
 void
-SharedSRAM::SRAMPort::recvFunctional(PacketPtr pkt)
+SRAM::SRAMPort::recvFunctional(PacketPtr pkt)
 {
     owner.handleFunctional(pkt);
 }
 
 bool
-SharedSRAM::SRAMPort::recvTimingReq(PacketPtr pkt)
+SRAM::SRAMPort::recvTimingReq(PacketPtr pkt)
 {
     return owner.handleTimingReq(pkt);
 }
 
 void
-SharedSRAM::SRAMPort::recvRespRetry()
+SRAM::SRAMPort::recvRespRetry()
 {
     owner.handleRespRetry();
 }
 
-SharedSRAM::SRAMStats::SRAMStats(statistics::Group *parent)
+SRAM::SRAMStats::SRAMStats(statistics::Group *parent)
     : statistics::Group(parent),
       ADD_STAT(numReads, statistics::units::Count::get(),
                "Total SRAM read requests"),
       ADD_STAT(numWrites, statistics::units::Count::get(),
                "Total SRAM write requests"),
       ADD_STAT(readBytes, statistics::units::Byte::get(),
-               "Total bytes read from SharedSRAM"),
+               "Total bytes read from this SRAM bank"),
       ADD_STAT(writeBytes, statistics::units::Byte::get(),
-               "Total bytes written to SharedSRAM"),
+               "Total bytes written to this SRAM bank"),
       ADD_STAT(bankConflicts, statistics::units::Count::get(),
-               "Total SRAM bank conflict events"),
+               "Total bank conflict events on this SRAM bank"),
       ADD_STAT(totalAccessTicks, statistics::units::Tick::get(),
                "Cumulative SRAM access latency in ticks"),
       ADD_STAT(avgAccessLatency, statistics::units::Tick::get(),
@@ -62,50 +62,32 @@ SharedSRAM::SRAMStats::SRAMStats(statistics::Group *parent)
     avgAccessLatency = totalAccessTicks / (numReads + numWrites);
 }
 
-SharedSRAM::SharedSRAM(const SharedSRAMParams &params)
+SRAM::SRAM(const SRAMParams &params)
     : memory::AbstractMemory(params),
       port(params.name + ".port", *this),
-      numBanks(params.num_banks),
-      bankWidth(params.bank_width),
       readLatency(params.read_latency),
       writeLatency(params.write_latency),
       cycleTime(params.cycle_time),
       dualPorted(params.port_type == "1R1W"),
-      mappingPolicy(MappingPolicy::INTERLEAVED),
-      bankReadFreeTick(params.num_banks, 0),
-      bankWriteFreeTick(params.num_banks, 0),
+      readFreeTick(0),
+      writeFreeTick(0),
       retryResp(false),
       dequeueEvent([this] { dequeueResponse(); }, name() + ".dequeueEvent"),
       stats(this)
 {
-    fatal_if(numBanks == 0, "%s: num_banks must be > 0", name());
-    fatal_if(bankWidth == 0, "%s: bank_width must be > 0", name());
     fatal_if(params.port_type != "1RW" && params.port_type != "1R1W",
              "%s: unsupported port_type '%s' (expected '1RW' or '1R1W')",
              name(), params.port_type);
 
-    if (params.mapping_policy == "interleaved") {
-        mappingPolicy = MappingPolicy::INTERLEAVED;
-    } else if (params.mapping_policy == "block") {
-        mappingPolicy = MappingPolicy::BLOCK;
-    } else if (params.mapping_policy == "xor") {
-        mappingPolicy = MappingPolicy::XOR;
-    } else {
-        fatal("%s: unsupported mapping_policy '%s' "
-              "(expected 'interleaved', 'block', or 'xor')",
-              name(), params.mapping_policy);
-    }
-
     DPRINTF(AccelSRAM,
-            "Initialized SharedSRAM: range=%s, banks=%u, bank_width=%uB, "
-            "r_lat=%lu, w_lat=%lu, cycle_time=%lu, port=%s, mapping=%s\n",
-            getAddrRange().to_string(), numBanks, bankWidth,
-            uint64_t(readLatency), uint64_t(writeLatency),
-            uint64_t(cycleTime), params.port_type, params.mapping_policy);
+            "Initialized single-bank SRAM: range=%s, r_lat=%lu, w_lat=%lu, "
+            "cycle_time=%lu, port=%s\n",
+            getAddrRange().to_string(), uint64_t(readLatency),
+            uint64_t(writeLatency), uint64_t(cycleTime), params.port_type);
 }
 
 void
-SharedSRAM::init()
+SRAM::init()
 {
     memory::AbstractMemory::init();
     fatal_if(!port.isConnected(), "%s: ResponsePort is unconnected!", name());
@@ -113,7 +95,7 @@ SharedSRAM::init()
 }
 
 Port &
-SharedSRAM::getPort(const std::string &if_name, PortID idx)
+SRAM::getPort(const std::string &if_name, PortID idx)
 {
     if (if_name == "port") {
         return port;
@@ -122,37 +104,13 @@ SharedSRAM::getPort(const std::string &if_name, PortID idx)
 }
 
 AddrRangeList
-SharedSRAM::handleGetAddrRanges() const
+SRAM::handleGetAddrRanges() const
 {
     return { getAddrRange() };
 }
 
-unsigned
-SharedSRAM::mapAddrToBank(Addr addr) const
-{
-    const Addr offset = addr - getAddrRange().start();
-    const uint64_t line_idx = offset / bankWidth;
-
-    switch (mappingPolicy) {
-      case MappingPolicy::INTERLEAVED:
-        return static_cast<unsigned>(line_idx % numBanks);
-
-      case MappingPolicy::BLOCK: {
-        const uint64_t bank_bytes =
-            std::max<uint64_t>(bankWidth, getAddrRange().size() / numBanks);
-        return static_cast<unsigned>((offset / bank_bytes) % numBanks);
-      }
-
-      case MappingPolicy::XOR: {
-        const uint64_t high_idx = line_idx / numBanks;
-        return static_cast<unsigned>((line_idx ^ high_idx) % numBanks);
-      }
-    }
-    return 0;
-}
-
 Tick
-SharedSRAM::handleAtomic(PacketPtr pkt)
+SRAM::handleAtomic(PacketPtr pkt)
 {
     access(pkt);
     const Cycles lat = pkt->isRead() ? readLatency : writeLatency;
@@ -160,13 +118,13 @@ SharedSRAM::handleAtomic(PacketPtr pkt)
 }
 
 void
-SharedSRAM::handleFunctional(PacketPtr pkt)
+SRAM::handleFunctional(PacketPtr pkt)
 {
     functionalAccess(pkt);
 }
 
 bool
-SharedSRAM::handleTimingReq(PacketPtr pkt)
+SRAM::handleTimingReq(PacketPtr pkt)
 {
     panic_if(!(pkt->isRead() || pkt->isWrite()),
              "%s: unsupported packet %s", name(), pkt->print());
@@ -179,11 +137,8 @@ SharedSRAM::handleTimingReq(PacketPtr pkt)
     const bool is_read = pkt->isRead();
     const Addr addr = pkt->getAddr();
     const unsigned size = pkt->getSize();
-    const unsigned bank = mapAddrToBank(addr);
 
-    Tick &free_tick =
-        (dualPorted && !is_read) ? bankWriteFreeTick[bank]
-                                 : bankReadFreeTick[bank];
+    Tick &free_tick = (dualPorted && !is_read) ? writeFreeTick : readFreeTick;
 
     bool conflict = false;
     Tick start_tick = arrival_tick;
@@ -209,9 +164,9 @@ SharedSRAM::handleTimingReq(PacketPtr pkt)
     stats.totalAccessTicks += access_latency;
 
     DPRINTF(AccelSRAM,
-            "%s addr=0x%lx size=%u -> bank=%u%s (arrive=%lu, start=%lu, "
-            "ready=%lu, lat=%lu ticks)\n",
-            is_read ? "Read" : "Write", addr, size, bank,
+            "%s addr=0x%lx size=%u%s (arrive=%lu, start=%lu, ready=%lu, "
+            "lat=%lu ticks)\n",
+            is_read ? "Read" : "Write", addr, size,
             conflict ? " [CONFLICT]" : "", arrival_tick, start_tick,
             ready_tick, access_latency);
 
@@ -227,7 +182,7 @@ SharedSRAM::handleTimingReq(PacketPtr pkt)
 }
 
 void
-SharedSRAM::enqueueResponse(PacketPtr pkt, Tick ready_tick)
+SRAM::enqueueResponse(PacketPtr pkt, Tick ready_tick)
 {
     auto it = respQueue.end();
     while (it != respQueue.begin()) {
@@ -242,7 +197,7 @@ SharedSRAM::enqueueResponse(PacketPtr pkt, Tick ready_tick)
 }
 
 void
-SharedSRAM::scheduleDequeue()
+SRAM::scheduleDequeue()
 {
     if (retryResp || respQueue.empty()) {
         return;
@@ -256,7 +211,7 @@ SharedSRAM::scheduleDequeue()
 }
 
 void
-SharedSRAM::dequeueResponse()
+SRAM::dequeueResponse()
 {
     if (retryResp || respQueue.empty()) {
         return;
@@ -279,7 +234,7 @@ SharedSRAM::dequeueResponse()
 }
 
 void
-SharedSRAM::handleRespRetry()
+SRAM::handleRespRetry()
 {
     assert(retryResp);
     retryResp = false;

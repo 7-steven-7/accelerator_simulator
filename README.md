@@ -13,7 +13,7 @@
 
 本仓库是一个**轻量、高可扩展、周期精确（Cycle-Accurate）**的纯数字 AI 加速器开源仿真模板，基于 **gem5 v26.0 `NULL` ISA** 以独立 `EXTRAS` 插件形式构建，无需修改 gem5 主干源码，也不依赖操作系统镜像或交叉编译器。
 
-模拟器采用**控制面与数据面解耦**的硬件微架构设计，完整实现了片外主存（`MemCtrl + DDR4/DDR5`）、双端异步 `DMA`、片上总线（`NoncoherentXBar`）、多体共享缓存（`SharedSRAM`）、多脉动矩阵阵列（`MXU[0..N-1]`）、SIMD 向量单元（`VectorUnit`）与动态依赖调度器（`Controller` Scoreboard）的全链路时序建模，并在所有 Timing 事务中同步搬运与计算真实 **INT16** 数据载荷，支持仿真结束时的端到端逐元素黄金参考校验。
+模拟器采用**控制面与数据面解耦**的硬件微架构设计，完整实现了片外主存（`MemCtrl + DDR4/DDR5`）、双端异步 `DMA`、片上总线（`NoncoherentXBar`）、多体片上缓存（由多个独立单 Bank `SRAM` 组成）、多脉动矩阵阵列（`MXU[0..N-1]`）、SIMD 向量单元（`VectorUnit`）与动态依赖调度器（`Controller` Scoreboard）的全链路时序建模，并在所有 Timing 事务中同步搬运与计算真实 **INT16** 数据载荷，支持仿真结束时的端到端逐元素黄金参考校验。
 
 ---
 
@@ -25,7 +25,7 @@
 - [核心组件模拟原理](#核心组件模拟原理)
   - [1. Controller：Scoreboard 动态依赖调度与多槽位隔离](#1-controllerscoreboard-动态依赖调度与多槽位隔离)
   - [2. DMA 与片外主存：异步突发流水、双端背压与 DRAM 建模](#2-dma-与片外主存异步突发流水双端背压与-dram-建模)
-  - [3. SharedSRAM 与 NoncoherentXBar：多体映射、Bank 冲突与有序抢占](#3-sharedsram-与-noncoherentxbar多体映射bank-冲突与有序抢占)
+  - [3. 单 Bank SRAM 与 NoncoherentXBar：真多体并发拓扑、Bank 冲突与有序响应](#3-单-bank-sram-与-noncoherentxbar真多体并发拓扑bank-冲突与有序响应)
   - [4. MXU 脉动阵列、VectorUnit 向量单元与 WorkloadDriver](#4-mxu-脉动阵列vectorunit-向量单元与-workloaddriver)
 - [算子映射框架（Conv2D / FlashAttention / Naive Attention）](#算子映射框架conv2d-flashattention--naive-attention)
 - [快速开始](#快速开始)
@@ -42,7 +42,7 @@
 | **零侵入 gem5 `EXTRAS` 架构** | 通过 `scons EXTRAS=.../src/accel` 编译至 `build/NULL/gem5.opt`，完全解耦于 gem5 上游源码树，增量编译仅需数秒。 |
 | **真实 Timing + Functional 双重闭环** | 所有访存严格遵循 gem5 `sendTimingReq / recvReqRetry / sendTimingResp` 异步流控契约；仿真结束时通过零周期 Functional 通道比对 CPU 黄金结果，确保 100% 比特精确。 |
 | **动态 Scoreboard 乱序调度** | 自动追踪每个任务的读/写物理地址区间，实时检测 `RAW / WAR / WAW` 冒险，越过阻塞队头（HOL Bypass），自动实现多 `MXU`、`VectorUnit` 与 `DMA` 的并行重叠。 |
-| **可配置多体 SharedSRAM** | 继承 `memory::AbstractMemory`，支持 `interleaved` / `xor` / `block` 三种 Bank 映射、`1RW` / `1R1W` 端口模型、Bank 冲突精确统计与有序 `RespQueue` 动态抢占。 |
+| **单 Bank `SRAM` + 真多体并发拓扑** | `SRAM` 为**单 Bank** 硬件模型（继承 `memory::AbstractMemory`，支持 `1RW` / `1R1W` 端口、Bank 冲突排队与有序 `RespQueue`）；系统拓扑层通过实例化 `N` 个单 Bank `SRAM` 并以 gem5 原生 `interleaved` / `xor` / `block` `AddrRange` 分别挂载到 `NoncoherentXBar` 的 `N` 个独立端口，实现真正的多主控多 Bank 并发入口带宽与逐 Bank 统计。 |
 | **即插即用片外 DRAM 模型** | 直接复用 gem5 工业级 `MemCtrl`（FR-FCFS + Row Buffer + Posted Write Queue），通过 `--dram-class` 即可切换 `DDR4_2400_16x4`、`DDR5_6400_4x8`、`LPDDR5`、`HBM` 等内存颗粒。 |
 | **丰富可观测性** | 全面接入 gem5 `statistics::Scalar / Formula` 与分模块 `DebugFlag`（`AccelCtrl`、`AccelDMA`、`AccelSRAM`、`AccelMXU`、`AccelVec`、`AccelDriver`），一键导出周期级日志与统计报告。 |
 
@@ -77,7 +77,7 @@
     ├── mxu/
     │   └── mxu.hh/.cc              # 脉动矩阵阵列（4 阶段 FSM + INT16 饱和乘加）
     ├── sram/
-    │   └── shared_sram.hh/.cc      # 多体片上 SharedSRAM（Bank 映射与冲突仲裁）
+    │   └── sram.hh/.cc             # 单 Bank 片上 SRAM 模型（1RW/1R1W、冲突排队与有序响应）
     └── vector/
         └── vector_unit.hh/.cc      # SIMD 向量单元（ACT / NORM / REDUCT）
 ```
@@ -91,7 +91,7 @@
 模拟器采用**控制面与数据面分离**的硬件组织方式：
 
 - **控制面**：`WorkloadDriver` 将多 Tile 计算图拆解为标准化的 `TaskDesc` 提交至 `Controller`；`Controller` 向空闲硬件单元派发任务，各单元完成后经 `onTaskDone(task_id)` 回调通知调度器释放硬件资源并唤醒依赖任务。
-- **数据面**：所有片上计算单元（`MXU[0..N-1]`、`VectorUnit`）与 `DMA.sram_port` 均作为 `RequestPort` 接入 64 B 位宽的 `NoncoherentXBar`，共享访问片上 `SharedSRAM`；`DMA.dram_port` 独立直连片外 `MemCtrl + DRAM`，避免片外主存时延直接阻塞片上总线。
+- **数据面**：所有片上计算单元（`MXU[0..N-1]`、`VectorUnit`）与 `DMA.sram_port` 均作为 `RequestPort` 接入 64 B 位宽的 `NoncoherentXBar`，并行访问由 `num_banks` 个独立单 Bank `SRAM` 组成的片上存储阵列（每个 Bank 独占一条 `NoncoherentXBar` `mem_side_ports` 与独立请求仲裁层）；`DMA.dram_port` 独立直连片外 `MemCtrl + DRAM`，避免片外主存时延直接阻塞片上总线。
 
 <p align="center">
   <img src="docs/images/01_system_topology.png" alt="全系统微架构与端口拓扑" width="96%">
@@ -99,7 +99,7 @@
 
 ### 双物理地址空间与逻辑槽位布局
 
-片外主存（`0x0000_0000`）与片上 `SharedSRAM`（`0x8000_0000`）占据互不重叠的独立物理地址区间。片上 `SharedSRAM` 在逻辑上被划分为 `num_slots` 个独立槽位（Slot），每个 Tile 通过 `slot = tile_id % num_slots` 映射到专属槽位，内部顺序排布输入矩阵 `A_sram`、权重矩阵 `B_sram`、矩阵乘中间结果 `C_sram` 与向量后处理输出 `Y_sram`。
+片外主存（`0x0000_0000`）与片上 `SRAM` 阵列（`0x8000_0000`）占据互不重叠的独立物理地址区间。片上 `SRAM` 在逻辑上被划分为 `num_slots` 个独立槽位（Slot），每个 Tile 通过 `slot = tile_id % num_slots` 映射到专属槽位，内部顺序排布输入矩阵 `A_sram`、权重矩阵 `B_sram`、矩阵乘中间结果 `C_sram` 与向量后处理输出 `Y_sram`。
 
 <p align="center">
   <img src="docs/images/02_address_map.png" alt="双物理地址空间与逻辑槽位布局" width="94%">
@@ -137,7 +137,7 @@
 
 #### 2.1 异步突发拆分与滑动窗口流水
 
-`DMA` 负责在片外 DRAM 与片上 `SharedSRAM` 之间执行双向大块数据搬运（`DMA_LOAD` 与 `DMA_STORE`）。其内部采用五级异步流水：
+`DMA` 负责在片外 DRAM 与片上 `SRAM` 之间执行双向大块数据搬运（`DMA_LOAD` 与 `DMA_STORE`）。其内部采用五级异步流水：
 1. **突发拆分**：按 `burst_size`（默认 64 B）将任意字节长度的大块传输拆分为连续 Timing Packet，并自动裁切非对齐尾块；
 2. **滑动窗口并发**：在 `inflight < max_inflight` 约束下持续并发发射多笔在途读请求，每收到一笔目的端 `WriteResp` 即释放一个窗口槽位并补发后续突发；
 3. **异步读转写 FIFO**：`recvTimingResp(ReadResp)` 将读回的 64 B 有效载荷封装为 `WriteReq` 压入 `pendingWrites` 队列后立即返回 `true`，绝不在读回调中阻塞等待写端。
@@ -158,19 +158,21 @@
 
 ---
 
-### 3. SharedSRAM 与 NoncoherentXBar：多体映射、Bank 冲突与有序抢占
+### 3. 单 Bank SRAM 与 NoncoherentXBar：真多体并发拓扑、Bank 冲突与有序响应
 
-源码位置：[src/accel/sram/shared_sram.hh](src/accel/sram/shared_sram.hh)、[src/accel/sram/shared_sram.cc](src/accel/sram/shared_sram.cc)
+源码位置：[src/accel/sram/sram.hh](src/accel/sram/sram.hh)、[src/accel/sram/sram.cc](src/accel/sram/sram.cc)、[configs/run_accel.py](configs/run_accel.py)
 
-#### 3.1 多体映射、端口时间戳模型与有序 RespQueue
+> **架构说明**：C++ SimObject `SRAM` 被明确建模为**单 Bank 的片上 SRAM（Single-Bank SRAM）**，每个 `SRAM` 实例代表一块独立的物理 SRAM Bank，仅包含单个 `ResponsePort` 与该 Bank 自身的时序状态。多体片上存储阵列是在系统拓扑层（`configs/run_accel.py`）通过实例化 `num_banks` 个独立的单 Bank `SRAM`（`system.sram_banks[0..N-1]`），并将其分别挂接到 `NoncoherentXBar` 的 `N` 个 `mem_side_ports` 组装而成。
 
-`SharedSRAM` 继承自 `gem5::memory::AbstractMemory`，在 Timing 访存中同步读写底层真实字节数组，同时通过以下三阶段完成周期精确的 Bank 冲突建模：
-- **地址映射引擎**：支持 `interleaved`（64 B 轮转交错）、`xor`（高低位异或打散 $2^k$ 跨步热点）与 `block`（连续分块映射）三种策略；
-- **Bank 空闲时间戳数组**：在 `1RW` 模式下每个 Bank 共享单个 `freeTick[b]`，满足 $t_{\text{service}} = \max(t_{\text{now}},\, \text{freeTick}[b])$、$\text{freeTick}'[b] = t_{\text{service}} + T_{\text{cycle}}$、$t_{\text{resp}} = t_{\text{service}} + T_{\text{access}}$，当 $\text{freeTick}[b] > t_{\text{now}}$ 时计为一次 Bank 冲突；在 `1R1W` 模式下拆分为 `readFreeTick[b]` 与 `writeFreeTick[b]`，支持同 Bank 同周期读写并行；
-- **有序 `RespQueue` 与动态抢占**：响应队列按 $t_{\text{resp}}$ 升序维护。当命中空闲 Bank 的后到请求计算出的 $t_{\text{resp}}$ 早于原队头时，立即调用 `reschedule(respEvent, frontTick)` 将响应事件提前，避免慢 Bank 阻塞快 Bank 返回。
+#### 3.1 多体并发拓扑、端口时间戳模型与有序 RespQueue
+
+每个单 Bank `SRAM` 继承自 `gem5::memory::AbstractMemory`（原生支持连续、交错与 XOR 掩码 `AddrRange` 下的真实字节存储），并结合 `NoncoherentXBar` 完成周期精确的多体并行与 Bank 冲突建模：
+- **拓扑层多 Bank 地址路由与真并发入口**：`configs/run_accel.py` 中的 `build_sram_bank_ranges()` 利用 gem5 原生 `AddrRange`（及 `ModuloAddrRange`）为 `N` 个单 Bank `SRAM` 分配互不重叠的地址空间，支持 `interleaved`（64 B 轮转交错）、`xor`（高低位掩码异或打散 $2^k$ 跨步热点）与 `block`（连续分块）三种映射。由于每个 `SRAM` Bank 独占一个 `NoncoherentXBar` `mem_side_port`，交叉开关自动为每个 Bank 创建独立的 `reqLayer[b]`，多个 `MXU`、`VectorUnit` 与 `DMA` 在同一周期访问不同 Bank 时可完全并行进入与返回，彻底消除单端口入口瓶颈，并在 `stats.txt` 中自动生成逐 Bank 独立统计（`system.sram_banks0..N-1`）；
+- **单 Bank 端口时间戳模型**：每个单 Bank `SRAM` 内部维护空闲时间戳——在 `1RW` 模式下读写共享 `readFreeTick`，满足 $t_{\text{service}} = \max(t_{\text{arrive}},\, \text{freeTick})$、$\text{freeTick}' = t_{\text{service}} + T_{\text{cycle}}$、$t_{\text{resp}} = t_{\text{service}} + T_{\text{access}}$，当 $t_{\text{arrive}} < \text{freeTick}$ 时计为一次 Bank 冲突；在 `1R1W` 模式下拆分为 `readFreeTick` 与 `writeFreeTick`，支持同 Bank 读写并行；
+- **独立 `RespQueue` 与有序响应**：每个单 Bank `SRAM` 各自维护独立的 `respQueue`、`retryResp` 与 `dequeueEvent`（不同 Bank 之间不会因响应侧背压互相阻塞）。队列按 $t_{\text{resp}}$ 升序维护并通过 `matchAddr()` 保证同地址严格保序，同时在队头提前时调用 `reschedule()` 及时触发响应返回。
 
 <p align="center">
-  <img src="docs/images/07_sram_bank_architecture.png" alt="SharedSRAM 内部多体映射、Bank 时间戳与有序响应队列" width="96%">
+  <img src="docs/images/07_sram_bank_architecture.png" alt="片上多 Bank SRAM 映射、Bank 时间戳与有序响应队列示意" width="96%">
 </p>
 
 #### 3.2 Bank 冲突微观时序机制
@@ -193,7 +195,7 @@
 
 $$T_{\text{compute}} = \left\lceil \frac{M}{R} \right\rceil \cdot \left\lceil \frac{N}{C} \right\rceil \cdot (R + C + K - 2) + T_{\text{drain}}$$
 
-`MXU` 将结果矩阵 `C` 写回 `SharedSRAM` 后通知 `Controller`，使矩阵阵列与向量单元在数据流上完全解耦，便于多 `MXU` 并行扩展与任意算子编排。
+`MXU` 将结果矩阵 `C` 写回片上 `SRAM` 后通知 `Controller`，使矩阵阵列与向量单元在数据流上完全解耦，便于多 `MXU` 并行扩展与任意算子编排。
 
 <p align="center">
   <img src="docs/images/09_mxu_fsm.png" alt="MXU 四阶段有限状态机与脉动阵列周期模型" width="96%">
@@ -351,9 +353,9 @@ OUT_DIR=m5out/my_exp DEBUG_FLAGS="" ./scripts/run.sh [参数列表]
 | `--burst-size` | `64` | DMA 与计算单元单笔 Timing 突发字节数 |
 | `--dma-inflight` | `16` | DMA 滑动窗口最大在途事务数 |
 | `--unit-inflight` | `8` | MXU / VectorUnit 访存并发窗口深度 |
-| `--xbar-width` | `64` | 片上 `NoncoherentXBar` 数据位宽（字节/周期） |
-| `--sram-size` | `256kB` | `SharedSRAM` 总容量 |
-| `--num-banks` | `16` | `SharedSRAM` 独立 Bank 数量（建议为 2 的幂） |
+| `--xbar-width` | `64` | 片上 `NoncoherentXBar` 单端口数据位宽（字节/周期） |
+| `--sram-size` | `2MiB` | 片上多 Bank `SRAM` 总容量（由 `num_banks` 个单 Bank `SRAM` 均分） |
+| `--num-banks` | `16` | 独立单 Bank `SRAM` 实例数量（`xor` 模式需为 2 的幂） |
 | `--sram-read-lat` | `2` | SRAM 读响应延迟（周期） |
 | `--sram-write-lat` | `2` | SRAM 写响应延迟（周期） |
 | `--sram-cycle-time` | `4` | 单个 Bank 的最小连续服务间隔（周期） |
@@ -377,7 +379,7 @@ OUT_DIR=m5out/exp_scoreboard ./scripts/run.sh --schedule-mode scoreboard
 OUT_DIR=m5out/exp_pre_int ./scripts/run.sh --preload-all --mapping interleaved
 OUT_DIR=m5out/exp_pre_blk ./scripts/run.sh --preload-all --mapping block
 
-# 3. 32×32×32 (6 Tiles) 对比三种 SharedSRAM 地址映射策略
+# 3. 32×32×32 (6 Tiles) 对比三种片上 SRAM 地址映射策略
 for m in interleaved xor block; do
   OUT_DIR=m5out/exp_sram_${m} ./scripts/run.sh \
     --tile-m 32 --tile-n 32 --tile-k 32 --num-tiles 6 --mapping "${m}"
@@ -411,7 +413,7 @@ OUT_DIR=m5out/exp_trace DEBUG_FLAGS="AccelCtrl,AccelMXU" ./scripts/run.sh \
 ### Level 2：自定义系统拓扑（修改 `configs/run_accel.py`，无需编译）
 
 所有硬件对象实例化与端口连线均位于 [configs/run_accel.py](configs/run_accel.py)：
-- **多时钟域建模**：为 `MXU` 或 `SharedSRAM` 独立绑定不同的 `SrcClockDomain`，gem5 的全局 Tick 机制会自动对齐跨时钟域事务；
+- **多时钟域建模**：为 `MXU` 或单 Bank `SRAM`（`sram_banks`）独立绑定不同的 `SrcClockDomain`，gem5 的全局 Tick 机制会自动对齐跨时钟域事务；
 - **多通道片外主存 / 多 DMA 引擎**：实例化多个 `MemCtrl` 通道并通过额外 `NoncoherentXBar` 按地址交错映射连接至 `DMA.dram_port`。
 
 ### Level 3：新增算子或自定义硬件组件（C++ + Python SimObject）

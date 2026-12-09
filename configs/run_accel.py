@@ -22,10 +22,103 @@ from m5.objects.Accelerator import (
     Controller,
     DMA,
     MXU,
-    SharedSRAM,
+    SRAM,
     VectorUnit,
     WorkloadDriver,
 )
+from m5.params import ModuloAddrRange
+
+
+def _is_pow2(val: int) -> bool:
+    return val > 0 and (val & (val - 1)) == 0
+
+
+def build_sram_bank_ranges(
+    base_addr: int,
+    total_size_bytes: int,
+    num_banks: int,
+    bank_width: int,
+    mapping: str,
+):
+    """Build per-bank AddrRanges for N independent single-bank SRAM macros.
+
+    Each bank attaches to its own NoncoherentXBar mem_side_port so the crossbar
+    creates N independent request layers and supports true multi-bank parallel
+    ingress/egress across concurrent MXU / VectorUnit / DMA requestors.
+    """
+    if num_banks <= 0:
+        raise ValueError(f"--num-banks must be > 0 (got {num_banks})")
+    if bank_width <= 0:
+        raise ValueError(f"--burst-size must be > 0 (got {bank_width})")
+    if total_size_bytes <= 0 or total_size_bytes % num_banks != 0:
+        raise ValueError(
+            f"--sram-size ({total_size_bytes} B) must be divisible by "
+            f"--num-banks ({num_banks})"
+        )
+
+    if num_banks == 1:
+        return [AddrRange(start=base_addr, size=total_size_bytes)]
+
+    if mapping == "block":
+        bank_bytes = total_size_bytes // num_banks
+        return [
+            AddrRange(start=base_addr + b * bank_bytes, size=bank_bytes)
+            for b in range(num_banks)
+        ]
+
+    if not _is_pow2(bank_width):
+        raise ValueError(
+            f"--burst-size ({bank_width}) must be a power of 2 for "
+            f"mapping='{mapping}'"
+        )
+    low_bit = bank_width.bit_length() - 1
+
+    if mapping == "interleaved":
+        if _is_pow2(num_banks):
+            intlv_bits = num_banks.bit_length() - 1
+            intlv_high_bit = low_bit + intlv_bits - 1
+            return [
+                AddrRange(
+                    start=base_addr,
+                    size=total_size_bytes,
+                    intlvHighBit=intlv_high_bit,
+                    intlvBits=intlv_bits,
+                    intlvMatch=b,
+                )
+                for b in range(num_banks)
+            ]
+        return [
+            ModuloAddrRange(
+                start=base_addr,
+                size=total_size_bytes,
+                stripes=num_banks,
+                stripeMatch=b,
+                intlvLowBit=low_bit,
+            )
+            for b in range(num_banks)
+        ]
+
+    if mapping == "xor":
+        if not _is_pow2(num_banks):
+            raise ValueError(
+                f"--num-banks ({num_banks}) must be a power of 2 for mapping='xor'"
+            )
+        intlv_bits = num_banks.bit_length() - 1
+        intlv_high_bit = low_bit + intlv_bits - 1
+        xor_high_bit = intlv_high_bit + intlv_bits
+        return [
+            AddrRange(
+                start=base_addr,
+                size=total_size_bytes,
+                intlvHighBit=intlv_high_bit,
+                intlvBits=intlv_bits,
+                xorHighBit=xor_high_bit,
+                intlvMatch=b,
+            )
+            for b in range(num_banks)
+        ]
+
+    raise ValueError(f"Unsupported SRAM mapping policy: {mapping}")
 
 
 def parse_args():
@@ -49,19 +142,19 @@ def parse_args():
     parser.add_argument("--dma-inflight", type=int, default=16, help="DMA max concurrent in-flight bursts")
     parser.add_argument("--unit-inflight", type=int, default=8, help="MXU / VectorUnit max in-flight bursts")
 
-    # On-Chip Interconnect & Multi-Bank SharedSRAM
-    parser.add_argument("--xbar-width", type=int, default=64, help="NoncoherentXBar width (bytes/cycle)")
-    parser.add_argument("--sram-size", default="2MiB", help="On-chip SharedSRAM capacity")
-    parser.add_argument("--num-banks", type=int, default=16, help="SharedSRAM bank count")
-    parser.add_argument("--sram-read-lat", type=int, default=2, help="SharedSRAM read latency (cycles)")
-    parser.add_argument("--sram-write-lat", type=int, default=2, help="SharedSRAM write latency (cycles)")
-    parser.add_argument("--sram-cycle-time", type=int, default=4, help="SharedSRAM per-bank recovery interval (cycles)")
-    parser.add_argument("--port-type", choices=["1RW", "1R1W"], default="1RW", help="SRAM bank port model")
+    # On-Chip Interconnect & Multi-Bank SRAM (composed of N single-bank SRAM instances)
+    parser.add_argument("--xbar-width", type=int, default=64, help="NoncoherentXBar per-port width (bytes/cycle)")
+    parser.add_argument("--sram-size", default="2MiB", help="Total on-chip SRAM capacity across all banks")
+    parser.add_argument("--num-banks", type=int, default=16, help="Number of independent single-bank SRAM instances")
+    parser.add_argument("--sram-read-lat", type=int, default=2, help="Per-bank SRAM read latency (cycles)")
+    parser.add_argument("--sram-write-lat", type=int, default=2, help="Per-bank SRAM write latency (cycles)")
+    parser.add_argument("--sram-cycle-time", type=int, default=4, help="Per-bank SRAM recovery interval (cycles)")
+    parser.add_argument("--port-type", choices=["1RW", "1R1W"], default="1RW", help="Per-bank SRAM port model")
     parser.add_argument(
         "--mapping",
         choices=["interleaved", "block", "xor"],
         default="interleaved",
-        help="SharedSRAM address-to-bank mapping policy",
+        help="Address-to-bank routing policy across SRAM banks",
     )
 
     # Scheduling & Workload Selection
@@ -92,12 +185,12 @@ def parse_args():
     parser.add_argument(
         "--no-double-buffer",
         action="store_true",
-        help="Disable multi-slot / ping-pong buffering in SharedSRAM",
+        help="Disable multi-slot / ping-pong buffering in on-chip SRAM",
     )
     parser.add_argument(
         "--preload-all",
         action="store_true",
-        help="Preload all tile inputs into SharedSRAM before compute (gemm mode)",
+        help="Preload all tile inputs into on-chip SRAM before compute (gemm mode)",
     )
 
     # Conv2D options
@@ -214,6 +307,13 @@ def main():
 
     ddr_range = AddrRange(start=0x00000000, size=args.dram_size)
     sram_range = AddrRange(start=0x80000000, size=args.sram_size)
+    sram_bank_ranges = build_sram_bank_ranges(
+        base_addr=int(sram_range.start),
+        total_size_bytes=int(sram_range.size()),
+        num_banks=args.num_banks,
+        bank_width=args.burst_size,
+        mapping=args.mapping,
+    )
     system.mem_ranges = [ddr_range, sram_range]
 
     # 2. Off-chip main memory (MemCtrl + selectable gem5 DRAM device)
@@ -223,23 +323,23 @@ def main():
     system.mem_ctrl = MemCtrl()
     system.mem_ctrl.dram = dram_cls(range=ddr_range)
 
-    # 3. On-chip interconnect & multi-bank SharedSRAM
+    # 3. On-chip interconnect & multi-bank SRAM (N independent single-bank SRAMs)
     system.sram_xbar = NoncoherentXBar(
         width=args.xbar_width,
         frontend_latency=1,
         forward_latency=1,
         response_latency=1,
     )
-    system.shared_sram = SharedSRAM(
-        range=sram_range,
-        num_banks=args.num_banks,
-        bank_width=args.burst_size,
-        read_latency=args.sram_read_lat,
-        write_latency=args.sram_write_lat,
-        cycle_time=args.sram_cycle_time,
-        port_type=args.port_type,
-        mapping_policy=args.mapping,
-    )
+    system.sram_banks = [
+        SRAM(
+            range=sram_bank_ranges[b],
+            read_latency=args.sram_read_lat,
+            write_latency=args.sram_write_lat,
+            cycle_time=args.sram_cycle_time,
+            port_type=args.port_type,
+        )
+        for b in range(args.num_banks)
+    ]
 
     # 4. Accelerator compute, DMA, and controller components
     system.mxus = [
@@ -303,7 +403,8 @@ def main():
     for mxu in system.mxus:
         mxu.sram_port = system.sram_xbar.cpu_side_ports
     system.vector_unit.sram_port = system.sram_xbar.cpu_side_ports
-    system.sram_xbar.mem_side_ports = system.shared_sram.port
+    for sram_bank in system.sram_banks:
+        system.sram_xbar.mem_side_ports = sram_bank.port
 
     root = Root(full_system=False, system=system)
     m5.instantiate()
@@ -317,7 +418,7 @@ def main():
         f"=== Starting Accelerator Simulation "
         f"(workload={wl_desc}, mode={args.schedule_mode}, "
         f"mxus={args.num_mxus}x[{args.array_size}x{args.array_size}], "
-        f"sram={args.num_banks}B/{args.mapping}/c={args.sram_cycle_time}, "
+        f"sram={args.num_banks}xSRAM/{args.mapping}/c={args.sram_cycle_time}, "
         f"dram={args.dram_class}) ==="
     )
     exit_event = m5.simulate()

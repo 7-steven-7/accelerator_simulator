@@ -13,7 +13,7 @@ SimObject(
         'MXU',
         'VectorUnit',
         'DMA',
-        'SharedSRAM',
+        'SRAM',
         'Controller',
         'WorkloadDriver',
     ],
@@ -23,7 +23,7 @@ SimObject(
 Source('mxu/mxu.cc')
 Source('vector/vector_unit.cc')
 Source('dma/dma.cc')
-Source('sram/shared_sram.cc')
+Source('sram/sram.cc')
 Source('controller/controller.cc')
 Source('driver/workload_driver.cc')
 
@@ -32,7 +32,7 @@ DebugFlag('AccelCtrl', 'Accelerator Controller & Scoreboard scheduler')
 DebugFlag('AccelMXU', 'Accelerator Matrix Execution Unit (MXU)')
 DebugFlag('AccelVec', 'Accelerator Vector Unit (Act / Norm / Reduct)')
 DebugFlag('AccelDMA', 'Accelerator Dual-Port DMA Engine')
-DebugFlag('AccelSRAM', 'Accelerator Multi-Bank Shared SRAM')
+DebugFlag('AccelSRAM', 'Accelerator Single-Bank On-Chip SRAM')
 DebugFlag('AccelDriver', 'Accelerator Workload Driver & Verifier')
 
 # 4. Compound DebugFlag (--debug-flags=Accel enables all accelerator traces)

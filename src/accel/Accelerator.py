@@ -17,7 +17,7 @@ class MXU(ClockedObject):
     cxx_class = "gem5::accel::MXU"
 
     system = Param.System(Parent.any, "System this MXU belongs to")
-    sram_port = RequestPort("Request port to on-chip NoncoherentXBar / SharedSRAM")
+    sram_port = RequestPort("Request port to on-chip NoncoherentXBar / SRAM")
 
     mxu_id = Param.Unsigned(0, "Identifier of this MXU instance")
     array_rows = Param.Unsigned(16, "Systolic array rows")
@@ -41,7 +41,7 @@ class VectorUnit(ClockedObject):
     cxx_class = "gem5::accel::VectorUnit"
 
     system = Param.System(Parent.any, "System this VectorUnit belongs to")
-    sram_port = RequestPort("Request port to on-chip NoncoherentXBar / SharedSRAM")
+    sram_port = RequestPort("Request port to on-chip NoncoherentXBar / SRAM")
 
     vec_lanes = Param.Unsigned(16, "Number of parallel vector lanes")
     act_latency = Param.Cycles(4, "Base pipeline latency for Act / Scale Unit")
@@ -64,36 +64,36 @@ class DMA(ClockedObject):
 
     system = Param.System(Parent.any, "System this DMA belongs to")
     mem_port = RequestPort("Request port to off-chip MemCtrl / DRAM")
-    sram_port = RequestPort("Request port to on-chip NoncoherentXBar / SharedSRAM")
+    sram_port = RequestPort("Request port to on-chip NoncoherentXBar / SRAM")
 
     burst_size = Param.Unsigned(64, "Bytes per DMA burst packet")
     max_inflight = Param.Unsigned(16, "Maximum concurrent in-flight bursts")
 
 
-class SharedSRAM(AbstractMemory):
-    """Multi-bank on-chip Scratchpad SRAM with configurable mapping and bank conflicts."""
+class SRAM(AbstractMemory):
+    """Single-bank on-chip Scratchpad SRAM macro.
 
-    type = "SharedSRAM"
-    cxx_header = "accel/sram/shared_sram.hh"
-    cxx_class = "gem5::accel::SharedSRAM"
+    Models a single physical SRAM bank with configurable access latency, cycle
+    time, and port model ('1RW' or '1R1W'). Multi-bank scratchpad topologies
+    are composed in the Python system configuration by instantiating multiple
+    single-bank SRAM objects with interleaved, XOR-masked, or block-partitioned
+    AddrRanges connected to separate NoncoherentXBar mem_side_ports.
+    """
+
+    type = "SRAM"
+    cxx_header = "accel/sram/sram.hh"
+    cxx_class = "gem5::accel::SRAM"
 
     port = ResponsePort("Response port connected to on-chip NoncoherentXBar")
-
-    num_banks = Param.Unsigned(16, "Number of independent SRAM banks")
-    bank_width = Param.Unsigned(64, "Bank interleaving granularity in bytes")
 
     read_latency = Param.Cycles(2, "SRAM read access latency in cycles")
     write_latency = Param.Cycles(2, "SRAM write access latency in cycles")
     cycle_time = Param.Cycles(
-        4, "Minimum cycles between consecutive accesses to the same bank"
+        4, "Minimum cycles between consecutive accesses to this SRAM bank"
     )
 
     port_type = Param.String(
         "1RW", "Bank port model: '1RW' (shared R/W) or '1R1W' (separate R/W)"
-    )
-    mapping_policy = Param.String(
-        "interleaved",
-        "Bank mapping policy: 'interleaved', 'block', or 'xor'",
     )
 
 
@@ -124,7 +124,7 @@ class WorkloadDriver(SimObject):
     start_delay = Param.Latency("10ns", "Delay before launching workload")
 
     sram_base_addr = Param.Addr(
-        0x80000000, "Base physical address of on-chip SharedSRAM"
+        0x80000000, "Base physical address of on-chip SRAM"
     )
     num_tiles = Param.Unsigned(4, "Number of matrix tiles (built-in GEMM mode)")
     tile_m = Param.Unsigned(64, "Tile matrix M dimension (built-in GEMM mode)")
@@ -137,7 +137,7 @@ class WorkloadDriver(SimObject):
         True, "Enable multi-slot ping-pong buffering (built-in GEMM mode)"
     )
     preload_all = Param.Bool(
-        False, "Preload all tiles into SharedSRAM before compute (built-in mode)"
+        False, "Preload all tiles into on-chip SRAM before compute (built-in mode)"
     )
 
     # Generic external program mode (.ntask + binary DRAM init & golden output)

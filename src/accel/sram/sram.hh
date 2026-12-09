@@ -1,26 +1,28 @@
-#ifndef __ACCEL_SRAM_SHARED_SRAM_HH__
-#define __ACCEL_SRAM_SHARED_SRAM_HH__
+#ifndef __ACCEL_SRAM_SRAM_HH__
+#define __ACCEL_SRAM_SRAM_HH__
 
 // =============================================================================
-// SharedSRAM (Multi-Bank On-Chip Scratchpad SRAM) Declaration
-//   1. Inherits gem5::memory::AbstractMemory for true backing-store byte storage;
-//   2. Exposes custom ResponsePort (SRAMPort) to on-chip NoncoherentXBar;
-//   3. Supports interleaved / block / xor address-to-bank mapping policies;
-//   4. Models per-bank conflict queueing under 1RW or 1R1W port configurations;
-//   5. Tracks reads, writes, bytes, bankConflicts, and Formula avgAccessLatency.
+// SRAM (Single-Bank On-Chip Scratchpad SRAM Macro) Declaration
+// Models ONE physical SRAM bank:
+//   1. Inherits gem5::memory::AbstractMemory for true backing-store byte storage
+//      (supports contiguous, interleaved, and XOR-masked AddrRanges natively);
+//   2. Exposes a dedicated ResponsePort (SRAMPort) to on-chip NoncoherentXBar;
+//   3. Models bank conflict queueing under 1RW or 1R1W port configurations;
+//   4. Maintains an ordered response queue preserving same-address ordering;
+//   5. Multi-bank on-chip SRAM topologies are composed in the system config by
+//      instantiating N single-bank SRAM objects connected to N XBar ports.
 // =============================================================================
 
 #include <cstdint>
 #include <list>
 #include <string>
-#include <vector>
 
 #include "base/statistics.hh"
 #include "base/types.hh"
 #include "mem/abstract_mem.hh"
 #include "mem/packet.hh"
 #include "mem/port.hh"
-#include "params/SharedSRAM.hh"
+#include "params/SRAM.hh"
 #include "sim/eventq.hh"
 
 namespace gem5
@@ -28,16 +30,9 @@ namespace gem5
 namespace accel
 {
 
-class SharedSRAM : public memory::AbstractMemory
+class SRAM : public memory::AbstractMemory
 {
   private:
-    enum class MappingPolicy
-    {
-        INTERLEAVED, // Low-order bank interleaving: (offset / bank_width) % num_banks
-        BLOCK,       // High-order contiguous block per bank
-        XOR,         // Low-order XOR high-order swizzle to break power-of-2 strides
-    };
-
     struct DeferredResp
     {
         Tick readyTick;
@@ -52,10 +47,10 @@ class SharedSRAM : public memory::AbstractMemory
     class SRAMPort : public ResponsePort
     {
       private:
-        SharedSRAM &owner;
+        SRAM &owner;
 
       public:
-        SRAMPort(const std::string &port_name, SharedSRAM &sram_owner)
+        SRAMPort(const std::string &port_name, SRAM &sram_owner)
             : ResponsePort(port_name), owner(sram_owner)
         {
         }
@@ -69,16 +64,16 @@ class SharedSRAM : public memory::AbstractMemory
     };
 
     SRAMPort port;
-    const unsigned numBanks;
-    const unsigned bankWidth;
     const Cycles readLatency;
     const Cycles writeLatency;
     const Cycles cycleTime;
     const bool dualPorted;
-    MappingPolicy mappingPolicy;
 
-    std::vector<Tick> bankReadFreeTick;
-    std::vector<Tick> bankWriteFreeTick;
+    // Next cycle tick when this single bank is free to accept a new access.
+    // In 1RW mode, reads and writes share readFreeTick; in 1R1W mode, reads
+    // use readFreeTick and writes use writeFreeTick independently.
+    Tick readFreeTick;
+    Tick writeFreeTick;
 
     std::list<DeferredResp> respQueue;
     bool retryResp;
@@ -96,7 +91,6 @@ class SharedSRAM : public memory::AbstractMemory
         statistics::Formula avgAccessLatency;
     } stats;
 
-    unsigned mapAddrToBank(Addr addr) const;
     void enqueueResponse(PacketPtr pkt, Tick ready_tick);
     void scheduleDequeue();
     void dequeueResponse();
@@ -108,7 +102,7 @@ class SharedSRAM : public memory::AbstractMemory
     void handleRespRetry();
 
   public:
-    explicit SharedSRAM(const SharedSRAMParams &params);
+    explicit SRAM(const SRAMParams &params);
 
     void init() override;
     Port &getPort(const std::string &if_name,
@@ -118,4 +112,4 @@ class SharedSRAM : public memory::AbstractMemory
 } // namespace accel
 } // namespace gem5
 
-#endif // __ACCEL_SRAM_SHARED_SRAM_HH__
+#endif // __ACCEL_SRAM_SRAM_HH__
